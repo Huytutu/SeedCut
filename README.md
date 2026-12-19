@@ -1,68 +1,78 @@
-# SeedCut
+<h1 align="center">SeedCut: Uncertainty-Guided Re-Looking for Visually Grounded VQA</h1>
 
-A minimal implementation of **SeedCut**: a training-free re-look pipeline for visually grounded multiple-choice
-VQA. The model looks at the regions its own uncertainty points at, then answers again from the full image and
-one masked view.
+<p align="center">
+  <a href="https://github.com/Huytutu/SeedCut"><img src="https://img.shields.io/badge/GitHub-Code-black" alt="GitHub Code"></a>
+  <img src="https://img.shields.io/badge/Python-3.10+-blue" alt="Python">
+  <img src="https://img.shields.io/badge/PyTorch-2.1+-ee4c2c" alt="PyTorch">
+  <img src="https://img.shields.io/badge/Training-free-green" alt="Training-free">
+</p>
 
-## Layout
+<p align="center"><b>Huy Nguyen</b></p>
 
-```
-seedcut/uncertainty.py  answer-entropy gradient on the visual tokens (U)
-seedcut/propose.py      Seed, Cut (half-maximum regions, ranking, nesting removal), phrase scores for Select
-seedcut/semantic.py     LatentLens word bank, question phrases, patch z-scores
-seedcut/pipeline.py     run_record: Select -> masked view -> answer, with full-image fallback
-seedcut/model.py        Qwen2.5-VL loading, prompts, generation
-seedcut/internvl.py     InternVL3-8B backend (up to 40 tiles)
-seedcut/llava_next.py   LLaVA-1.6-Mistral-7B backend (AnyRes)
-run.py                  one image, one question
-```
+## Overview
 
-## Setup
+### Abstract
+
+Large vision-language models (LVLMs) often answer multiple-choice questions about high-resolution images without
+attending to the small region that actually decides the answer. **SeedCut** is a training-free *re-look* pipeline:
+it measures where the model's own answer uncertainty points in the image, turns those locations into compact
+regions, and lets the model answer again from the full image plus one masked view. No parameters are updated.
+
+### Pipeline
+
+1. **Uncertainty (U).** Backpropagate the answer entropy to the visual tokens (entropy-gradient grounding).
+2. **Seed.** Take local maxima of the uncertainty map as region seeds.
+3. **Cut.** Grow each seed into a half-maximum region; rank regions and remove nested ones.
+4. **Select.** Score regions against the question's noun phrases with LatentLens and keep the best ones.
+5. **Re-look.** Answer again from the full image and one masked view; fall back to the full-image answer if the
+   masked view gives no parsable answer.
+
+## Highlights
+
+- **Training-free and model-agnostic:** no SFT, RL or reward model.
+- **Three backbones:** Qwen2.5-VL-7B (default), InternVL3-8B and LLaVA-1.6-Mistral-7B.
+- **Safe by construction:** a failed step falls back to the base answer.
+- **High-resolution aware:** Qwen2.5-VL runs at up to 12.8 MP; the uncertainty backward uses gradient
+  checkpointing and fits on two 24 GB GPUs.
+- **Benchmark prompts built in:** `vstar`, `hrbench`, `mmerw`.
+
+## Usage
+
+### Install
 
 ```bash
+git clone https://github.com/Huytutu/SeedCut.git && cd SeedCut
 pip install -r requirements.txt
 python -m spacy download en_core_web_sm
 ```
 
 ### Word bank
 
-LatentLens needs a contextual word bank from the backbone's own language model, at layer 24. For Qwen2.5-VL-7B,
-download it from
-[`McGill-NLP/contextual_embeddings-qwen2.5-vl-7b`](https://huggingface.co/McGill-NLP/contextual_embeddings-qwen2.5-vl-7b).
-The repo holds layers 1, 2, 4, 8, 16, 24, 26 and 27 (28 GB); SeedCut only needs layer 24 (3.7 GB). Run this
-from the root of this repository:
+LatentLens needs a contextual word bank from the backbone's own language model at layer 24. For Qwen2.5-VL-7B:
 
 ```bash
 huggingface-cli download McGill-NLP/contextual_embeddings-qwen2.5-vl-7b \
     --include "layer_24/*" --local-dir data/latentlens/qwen2.5-vl-7b
 ```
 
-With `huggingface_hub>=1.0`, use `hf download` with the same arguments.
+With `huggingface_hub>=1.0`, use `hf download` with the same arguments. Expected layout (`data/` is git-ignored):
 
-This gives the layout SeedCut expects (`data/` is git-ignored):
-
-```
-SeedCut/
-├── run.py
-├── seedcut/
-└── data/latentlens/qwen2.5-vl-7b/layer_24/embeddings_cache.pt
+```text
+SeedCut/data/latentlens/qwen2.5-vl-7b/layer_24/embeddings_cache.pt
 ```
 
-(sha256 of `embeddings_cache.pt`: `92cd6f0724dcda56838aadcf11de13157dee48246f73ed1e9633c7da4d0979e5`). On the first run SeedCut averages it
-into word prototypes and saves `layer_24/prototypes.pt` next to it, so the folder must be writable. To keep the
-bank elsewhere, set `SEEDCUT_BANK=<dir>` (the folder that contains `layer_24/`).
-
-For InternVL3-8B and LLaVA-1.6-Mistral-7B, build the layer-24 bank with the LatentLens recipe (a text-only
-forward of its concept corpus through the backbone's language model) and place it at
+`embeddings_cache.pt` has sha256 `92cd6f0724dcda56838aadcf11de13157dee48246f73ed1e9633c7da4d0979e5`. The first run
+saves `layer_24/prototypes.pt` next to it, so the folder must be writable. Use `SEEDCUT_BANK=<dir>` to keep the bank
+elsewhere. For InternVL3-8B and LLaVA-1.6, build the layer-24 bank with the LatentLens recipe and place it at
 `data/latentlens/internvl3-8b/layer_24/` or `data/latentlens/llava-1.6-mistral-7b/layer_24/`.
 
-## Run
+### Quick demo
 
-Three V*Bench questions are in `examples/samples.json`; `--sample` downloads that one image from the
-[`craigwu/vstar_bench`](https://huggingface.co/datasets/craigwu/vstar_bench) dataset and runs it:
+Three V*Bench questions are in `examples/samples.json`; `--sample` downloads that image from
+[`craigwu/vstar_bench`](https://huggingface.co/datasets/craigwu/vstar_bench):
 
 ```bash
-python run.py --sample 0   # glove material (answer A); 1: dustpan color (C); 2: motorcycle left or right of the dog (A)
+python run.py --sample 0   # 0: glove material (A); 1: dustpan color (C); 2: motorcycle vs. dog (A)
 ```
 
 On your own image:
@@ -71,14 +81,38 @@ On your own image:
 python run.py --image img.jpg --question "What is the color of the umbrella?" --options red blue green yellow
 ```
 
-- `--model` takes `Qwen/Qwen2.5-VL-7B-Instruct` (default), `OpenGVLab/InternVL3-8B-hf` or
-  `llava-hf/llava-v1.6-mistral-7b-hf`, as a hub id or a local path.
-- `--prompt vstar|hrbench|mmerw` uses that benchmark's prompt and answer parser (default `vstar`).
-- Qwen2.5-VL runs at its largest input, `--max-pixels 12845056` (12.8 MP). InternVL3 and LLaVA-1.6 run at
-  their largest input by default.
-- Decoding is greedy. At full resolution, the uncertainty backward uses gradient checkpointing and fits on two
-  24 GB GPUs (`CUDA_VISIBLE_DEVICES=0,1`); LLaVA-1.6 fits on one.
+| Flag | Meaning |
+| --- | --- |
+| `--model` | `Qwen/Qwen2.5-VL-7B-Instruct` (default), `OpenGVLab/InternVL3-8B-hf`, `llava-hf/llava-v1.6-mistral-7b-hf`; hub id or local path |
+| `--prompt` | `vstar` (default), `hrbench`, `mmerw` |
+| `--max-pixels` | Input budget; Qwen2.5-VL default is 12,845,056 (12.8 MP) |
 
-The output lists the selected regions, the noun phrases, the masked view's box, the answer with the view
-(`look_pred`) and the final answer (`final_pred`); if the view gives no parsable answer, the full-image answer
-is used.
+Decoding is greedy. The output lists selected regions, noun phrases, the masked view's box, the answer with the
+view (`look_pred`) and the final answer (`final_pred`).
+
+## Repository Layout
+
+```text
+.
+├── seedcut/
+│   ├── uncertainty.py   # answer-entropy gradient on visual tokens (U)
+│   ├── propose.py       # Seed, Cut, region ranking, phrase scores for Select
+│   ├── semantic.py      # LatentLens word bank, question phrases, patch z-scores
+│   ├── pipeline.py      # run_record: Select -> masked view -> answer (+ fallback)
+│   ├── model.py         # Qwen2.5-VL loading, prompts, generation
+│   ├── internvl.py      # InternVL3-8B backend (up to 40 tiles)
+│   └── llava_next.py    # LLaVA-1.6-Mistral-7B backend (AnyRes)
+├── examples/samples.json
+├── run.py               # one image, one question
+└── requirements.txt
+```
+
+## Related
+
+[`Seed-Cut-Select`](https://github.com/Huytutu/Seed-Cut-Select) is a smaller variant for Qwen2.5-VL-7B using
+relative uncertainty (`rrnorm`) and a seeded normalized cut.
+
+## Notes
+
+- This repository is a minimal implementation; benchmark evaluation scripts and cached runs are not included.
+- Results are not reported here. Add them once they come from a reproducible evaluation run.
